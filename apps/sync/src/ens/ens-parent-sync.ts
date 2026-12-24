@@ -1,4 +1,5 @@
 import { createPublicClient, http, zeroAddress, type Abi } from 'viem';
+import { mainnet, sepolia } from 'viem/chains';
 import { namehash, normalize } from 'viem/ens';
 import { ingestSubgraphTurtleToGraphdb } from '../graphdb-ingest.js';
 import { fetchAllFromSubgraph } from '../subgraph-client.js';
@@ -20,7 +21,7 @@ import {
   turtleJsonLiteral,
 } from '../rdf/common.js';
 
-// Default registry for mainnet/Sepolia (canonical ENS)
+// Canonical ENS registry address, tried on Linea when no registry is configured.
 const DEFAULT_ENS_REGISTRY_MAINNET = '0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e';
 
 // Linea naming registry contracts (used for tokenURI(name) + owner(node) fallback).
@@ -46,7 +47,6 @@ function getEnsRegistryForChain(chainId: number): string {
   const suffix = getChainSuffix(chainId);
   const val = process.env[`AGENTIC_TRUST_ENS_REGISTRY_${suffix}`]?.trim();
   if (val && val.startsWith('0x') && val.length === 42) return val;
-  if (chainId === 1 || chainId === 11155111) return DEFAULT_ENS_REGISTRY_MAINNET;
   if (chainId === 59144) return DEFAULT_LINEA_NAMING_REGISTRY_MAINNET;
   if (chainId === 59141) return DEFAULT_LINEA_NAMING_REGISTRY_SEPOLIA;
   return '';
@@ -357,6 +357,29 @@ async function readResolverEthAddress(
   return null;
 }
 
+// Chains where ENS itself is deployed. Names there are resolved through the ENS Universal Resolver, which covers
+// ENSv1, ENSv2 and offchain (CCIP-Read) names.
+function getEnsChain(chainId: number) {
+  if (chainId === 1) return mainnet;
+  if (chainId === 11155111) return sepolia;
+  return undefined;
+}
+
+async function readEnsRecords(client: ReturnType<typeof createPublicClient>, name: string) {
+  const orNull = <T>(p: Promise<T>) => p.catch(() => null);
+  // One request at a time, so a rate-limited RPC is less likely to drop records.
+  const resolver = await orNull(client.getEnsResolver({ name }));
+  const address = await orNull(client.getEnsAddress({ name }));
+  const description = await orNull(client.getEnsText({ name, key: 'description' }));
+  const url = await orNull(client.getEnsText({ name, key: 'url' }));
+  return {
+    resolver: resolver === zeroAddress ? null : normalizeEthAddress(resolver),
+    address: normalizeEthAddress(address),
+    description: description?.trim() || null,
+    url: url?.trim() || null,
+  };
+}
+
 function getEnsSubgraphUrl(chainId: number): string {
   // Prefer explicit per-chain env override.
   const byChain = process.env[`ENS_GRAPHQL_URL_${chainId}`] || process.env[`ENS_SUBGRAPH_URL_${chainId}`] || '';
@@ -501,16 +524,18 @@ export async function syncEnsParentForChain(
   // NOTE: Linea naming subgraphs often do not support ENS registry lookups like L1 ENS does.
   const isLineaSource = ensSourceChainId === 59144 || ensSourceChainId === 59141;
 
+  const ensChain = getEnsChain(ensSourceChainId);
+
   const registryAddress = getEnsRegistryForChain(ensSourceChainId);
   const registryAddr = registryAddress && registryAddress.startsWith('0x') ? (registryAddress as `0x${string}`) : null;
-  if (!registryAddr && !isLineaSource) {
+  if (!registryAddr && !isLineaSource && !ensChain) {
     throw new Error(
       `[sync] ens-parent missing ENS registry for ensSourceChainId=${ensSourceChainId}. ` +
-        `Set AGENTIC_TRUST_ENS_REGISTRY_${getChainSuffix(ensSourceChainId)} (or use default for mainnet/sepolia).`,
+        `Set AGENTIC_TRUST_ENS_REGISTRY_${getChainSuffix(ensSourceChainId)}.`,
     );
   }
 
-  const client = createPublicClient({ transport: http(rpcUrl) });
+  const client = createPublicClient({ chain: ensChain, transport: http(rpcUrl) });
   const registryAddrForLookup = (await (async () => {
     if (registryAddr) return registryAddr;
     // Heuristic: many ENS-like deployments reuse the canonical registry address. If no explicit registry is configured
@@ -663,8 +688,9 @@ export async function syncEnsParentForChain(
 
   for (const ens of subnames) {
     const node = (namehash(ens) as any) as `0x${string}`;
-    let resolver: `0x${string}` | null = null;
-    if (registryAddrForLookup) {
+    const ensRecords = ensChain ? await readEnsRecords(client, ens) : null;
+    let resolver: `0x${string}` | null = ensRecords?.resolver ?? null;
+    if (!ensChain && registryAddrForLookup) {
       try {
         const r = await client.readContract({
           address: registryAddrForLookup,
@@ -678,24 +704,28 @@ export async function syncEnsParentForChain(
         // registry may not implement resolver(node) on Durin L2
       }
     }
-    // Fallback to chain-specific resolver (e.g. Ethereum Sepolia universal resolver for subnames)
-    if (!resolver && defaultResolver) {
+    // Fallback to chain-specific resolver
+    if (!ensChain && !resolver && defaultResolver) {
       resolver = defaultResolver as `0x${string}`;
     }
 
     const tokenMeta =
       isLineaSource && registryAddrForLookup ? await readTokenUriMeta(client, registryAddrForLookup, node) : null;
 
-    const description =
-      tokenMeta?.description ?? (resolver ? await readResolverText(client, resolver, node, 'description') : null);
-    const url = tokenMeta?.url ?? (resolver ? await readResolverText(client, resolver, node, 'url') : null);
+    const description = ensRecords
+      ? ensRecords.description
+      : tokenMeta?.description ?? (resolver ? await readResolverText(client, resolver, node, 'description') : null);
+    const url = ensRecords
+      ? ensRecords.url
+      : tokenMeta?.url ?? (resolver ? await readResolverText(client, resolver, node, 'url') : null);
 
-    // Primary resolution: resolver addr record (if we can get a resolver).
+    // Primary resolution: Universal Resolver on mainnet/Sepolia, otherwise resolver addr record (if we can get a resolver).
     // Linea fallback: tokenURI metadata address, then registry owner(node).
-    const ethAddr =
-      tokenMeta?.address ??
-      (resolver ? await readResolverEthAddress(client, resolver, node) : null) ??
-      (isLineaSource && registryAddrForLookup ? await readRegistryOwnerAddress(client, registryAddrForLookup, node) : null);
+    const ethAddr = ensRecords
+      ? ensRecords.address
+      : tokenMeta?.address ??
+        (resolver ? await readResolverEthAddress(client, resolver, node) : null) ??
+        (isLineaSource && registryAddrForLookup ? await readRegistryOwnerAddress(client, registryAddrForLookup, node) : null);
 
     // Store ENS name nodes under the *target chain* so they can be joined to that chain's agent identities.
     const nameIri = ensNameIri(targetChainId, ens);
