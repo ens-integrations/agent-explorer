@@ -367,12 +367,11 @@ function getEnsChain(chainId: number) {
 
 async function readEnsRecords(client: ReturnType<typeof createPublicClient>, name: string) {
   const orNull = <T>(p: Promise<T>) => p.catch(() => null);
-  const [resolver, address, description, url] = await Promise.all([
-    orNull(client.getEnsResolver({ name })),
-    orNull(client.getEnsAddress({ name })),
-    orNull(client.getEnsText({ name, key: 'description' })),
-    orNull(client.getEnsText({ name, key: 'url' })),
-  ]);
+  // One request at a time, so a rate-limited RPC is less likely to drop records.
+  const resolver = await orNull(client.getEnsResolver({ name }));
+  const address = await orNull(client.getEnsAddress({ name }));
+  const description = await orNull(client.getEnsText({ name, key: 'description' }));
+  const url = await orNull(client.getEnsText({ name, key: 'url' }));
   return {
     resolver: resolver === zeroAddress ? null : normalizeEthAddress(resolver),
     address: normalizeEthAddress(address),
