@@ -21,7 +21,7 @@ import {
   turtleJsonLiteral,
 } from '../rdf/common.js';
 
-// Canonical ENS registry address, tried on Linea when no registry is configured.
+// Default registry for mainnet/Sepolia (canonical ENS)
 const DEFAULT_ENS_REGISTRY_MAINNET = '0x00000000000C2E074eC69A0dFb2997BA6C7d2e1e';
 
 // Linea naming registry contracts (used for tokenURI(name) + owner(node) fallback).
@@ -47,6 +47,7 @@ function getEnsRegistryForChain(chainId: number): string {
   const suffix = getChainSuffix(chainId);
   const val = process.env[`AGENTIC_TRUST_ENS_REGISTRY_${suffix}`]?.trim();
   if (val && val.startsWith('0x') && val.length === 42) return val;
+  if (chainId === 1 || chainId === 11155111) return DEFAULT_ENS_REGISTRY_MAINNET;
   if (chainId === 59144) return DEFAULT_LINEA_NAMING_REGISTRY_MAINNET;
   if (chainId === 59141) return DEFAULT_LINEA_NAMING_REGISTRY_SEPOLIA;
   return '';
@@ -380,6 +381,20 @@ async function readEnsRecords(client: ReturnType<typeof createPublicClient>, nam
   };
 }
 
+// The ENS subgraph lists a name as "[<labelhash>].parent.eth" when it does not know the label. The Universal Resolver
+// needs the label itself, so these names can only be looked up by node in the ENSv1 registry.
+function hasHashedLabel(name: string): boolean {
+  return name.split('.').some((label) => /^\[[0-9a-f]{64}\]$/.test(label));
+}
+
+// ENSv1 records stay behind when a name moves to ENSv2 or expires, so they are only used while the name is still active
+// in ENSv1. The Universal Resolver reports one shared ENSv1 fallback resolver for such names, the same as for "reverse".
+async function isStillInEnsV1(client: ReturnType<typeof createPublicClient>, name: string): Promise<boolean> {
+  const ensV1Resolver = await client.getEnsResolver({ name: 'reverse' });
+  const resolver = await client.getEnsResolver({ name });
+  return resolver !== zeroAddress && resolver === ensV1Resolver;
+}
+
 function getEnsSubgraphUrl(chainId: number): string {
   // Prefer explicit per-chain env override.
   const byChain = process.env[`ENS_GRAPHQL_URL_${chainId}`] || process.env[`ENS_SUBGRAPH_URL_${chainId}`] || '';
@@ -528,10 +543,10 @@ export async function syncEnsParentForChain(
 
   const registryAddress = getEnsRegistryForChain(ensSourceChainId);
   const registryAddr = registryAddress && registryAddress.startsWith('0x') ? (registryAddress as `0x${string}`) : null;
-  if (!registryAddr && !isLineaSource && !ensChain) {
+  if (!registryAddr && !isLineaSource) {
     throw new Error(
       `[sync] ens-parent missing ENS registry for ensSourceChainId=${ensSourceChainId}. ` +
-        `Set AGENTIC_TRUST_ENS_REGISTRY_${getChainSuffix(ensSourceChainId)}.`,
+        `Set AGENTIC_TRUST_ENS_REGISTRY_${getChainSuffix(ensSourceChainId)} (or use default for mainnet/sepolia).`,
     );
   }
 
@@ -686,11 +701,18 @@ export async function syncEnsParentForChain(
   lines.push(rdfPrefixes());
   lines.push('');
 
+  let parentInEnsV1: boolean | undefined;
+
   for (const ens of subnames) {
     const node = (namehash(ens) as any) as `0x${string}`;
-    const ensRecords = ensChain ? await readEnsRecords(client, ens) : null;
+    const isHashed = hasHashedLabel(ens);
+    const ensRecords = ensChain && !isHashed ? await readEnsRecords(client, ens) : null;
+    if (ensChain && isHashed) {
+      // A failed check is tried again for the next name.
+      parentInEnsV1 ??= await isStillInEnsV1(client, parentName).catch(() => undefined);
+    }
     let resolver: `0x${string}` | null = ensRecords?.resolver ?? null;
-    if (!ensChain && registryAddrForLookup) {
+    if ((!ensChain || (isHashed && parentInEnsV1)) && registryAddrForLookup) {
       try {
         const r = await client.readContract({
           address: registryAddrForLookup,
@@ -719,7 +741,8 @@ export async function syncEnsParentForChain(
       ? ensRecords.url
       : tokenMeta?.url ?? (resolver ? await readResolverText(client, resolver, node, 'url') : null);
 
-    // Primary resolution: Universal Resolver on mainnet/Sepolia, otherwise resolver addr record (if we can get a resolver).
+    // Primary resolution: Universal Resolver on mainnet/Sepolia (except hashed names), otherwise resolver addr record
+    // (if we can get a resolver).
     // Linea fallback: tokenURI metadata address, then registry owner(node).
     const ethAddr = ensRecords
       ? ensRecords.address
